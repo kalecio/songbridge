@@ -11,6 +11,38 @@ struct GithubRelease {
     tag_name: String,
     prerelease: bool,
     draft: bool,
+    published_at: Option<String>,
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+}
+
+fn latest_eligible_release_tag(
+    releases: impl IntoIterator<Item = GithubRelease>,
+    current_version: &semver::Version,
+    current_is_prerelease: bool,
+) -> Option<String> {
+    releases
+        .into_iter()
+        .filter(|release| {
+            !release.draft
+                && release.published_at.is_some()
+                && (current_is_prerelease || !release.prerelease)
+                && release
+                    .assets
+                    .iter()
+                    .any(|asset| asset.name == "latest.json")
+        })
+        .filter_map(|release| {
+            let version = release.tag_name.strip_prefix("songbridge-v")?;
+            let version = semver::Version::parse(version).ok()?;
+            (version > *current_version).then_some((version, release.tag_name))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, tag)| tag)
 }
 
 #[derive(Clone, Serialize)]
@@ -36,7 +68,9 @@ struct UpdateProgressData {
 }
 
 async fn latest_release_tag() -> Result<String, String> {
-    let current_is_prerelease = env!("CARGO_PKG_VERSION").contains('-');
+    let current_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|error| format!("Invalid installed version: {error}"))?;
+    let current_is_prerelease = !current_version.pre.is_empty();
     let releases = reqwest::Client::builder()
         .user_agent(concat!("Songbridge/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -51,27 +85,90 @@ async fn latest_release_tag() -> Result<String, String> {
         .await
         .map_err(|error| format!("Could not parse GitHub releases: {error}"))?;
 
-    releases
-        .into_iter()
-        .filter(|release| !release.draft && (current_is_prerelease || !release.prerelease))
-        .filter_map(|release| {
-            let version = release.tag_name.strip_prefix("songbridge-v")?;
-            semver::Version::parse(version)
-                .ok()
-                .map(|version| (version, release.tag_name))
-        })
-        .max_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, tag)| tag)
-        .ok_or_else(|| {
+    latest_eligible_release_tag(releases, &current_version, current_is_prerelease).ok_or_else(
+        || {
             format!(
-                "No published {} release was found",
+                "No published newer {} release with an updater manifest was found",
                 if current_is_prerelease {
                     "pre-release"
                 } else {
                     "stable"
                 }
             )
-        })
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{latest_eligible_release_tag, GithubRelease, GithubReleaseAsset};
+    use semver::Version;
+
+    fn release(
+        tag_name: &str,
+        prerelease: bool,
+        published: bool,
+        has_manifest: bool,
+    ) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag_name.into(),
+            prerelease,
+            draft: false,
+            published_at: published.then(|| "2026-12-01T00:00:00Z".into()),
+            assets: has_manifest
+                .then(|| GithubReleaseAsset {
+                    name: "latest.json".into(),
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn stable_release_is_not_selected_until_published_with_manifest() {
+        let current = Version::parse("1.0.0-rc.8").unwrap();
+
+        assert_eq!(
+            latest_eligible_release_tag(
+                [release("songbridge-v1.0.0", false, false, true)],
+                &current,
+                true,
+            ),
+            None,
+        );
+        assert_eq!(
+            latest_eligible_release_tag(
+                [release("songbridge-v1.0.0", false, true, false)],
+                &current,
+                true,
+            ),
+            None,
+        );
+        assert_eq!(
+            latest_eligible_release_tag(
+                [release("songbridge-v1.0.0", false, true, true)],
+                &current,
+                true,
+            )
+            .as_deref(),
+            Some("songbridge-v1.0.0"),
+        );
+    }
+
+    #[test]
+    fn newer_published_prerelease_is_still_offered() {
+        let current = Version::parse("1.0.0-rc.8").unwrap();
+
+        assert_eq!(
+            latest_eligible_release_tag(
+                [release("songbridge-v1.0.0-rc.9", true, true, true)],
+                &current,
+                true,
+            )
+            .as_deref(),
+            Some("songbridge-v1.0.0-rc.9"),
+        );
+    }
 }
 
 async fn check_release(app: &AppHandle) -> Result<Option<Update>, String> {
