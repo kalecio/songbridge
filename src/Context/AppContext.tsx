@@ -7,6 +7,11 @@ export interface ScanProgress {
   total: number;
 }
 
+export interface ScanRootStatus {
+  path: string;
+  complete: boolean;
+}
+
 interface AppContext {
   currentPath?: string;
   currentPlaylist: string[];
@@ -14,9 +19,11 @@ interface AppContext {
   isPlaying: boolean;
   isScanning: boolean;
   scanProgress: ScanProgress;
+  scanRoots?: ScanRootStatus[];
   shortcuts: ShortcutBindings;
   library: MetadataType[];
   libraryPaths: string[];
+  setScanRoots?: (_roots: ScanRootStatus[]) => void;
   metadata?: MetadataType;
   onRepeat: RepeatMode;
   onShuffle: boolean;
@@ -46,6 +53,7 @@ export const AppContext = createContext<AppContext>({
   isPlaying: false,
   isScanning: false,
   scanProgress: { current: 0, total: 0 },
+  scanRoots: [],
   shortcuts: DEFAULT_SHORTCUTS,
   library: [],
   libraryPaths: [],

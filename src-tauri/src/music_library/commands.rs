@@ -40,32 +40,75 @@ pub struct ScanProgress {
     pub total: usize,
 }
 
+#[derive(Clone, Serialize)]
+pub struct ScanRootStatus {
+    pub path: String,
+    pub complete: bool,
+}
+
+#[derive(Serialize)]
+pub struct ScanResult {
+    pub songs: Vec<AudioMetadata>,
+    pub roots: Vec<ScanRootStatus>,
+}
+
 const SCAN_PROGRESS_EVENT: &str = "scan-progress";
 
-fn collect_audio_files(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    dirs.iter()
-        .flat_map(|dir| {
-            WalkDir::new(dir)
-                .follow_links(true)
-                .into_iter()
-                .filter_map(|e| match e {
-                    Ok(entry) => Some(entry),
-                    Err(err) => {
-                        log::warn!("Directory walk error: {}", err);
-                        None
-                    }
-                })
-                .filter(|e| e.file_type().is_file())
-                .filter(|e| {
-                    e.path()
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(|ext| AUDIO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
-                        .unwrap_or(false)
-                })
-                .map(|e| e.path().to_path_buf())
-                .collect::<Vec<_>>()
-        })
+fn collect_audio_files(
+    dirs: &[std::path::PathBuf],
+) -> (Vec<std::path::PathBuf>, Vec<ScanRootStatus>) {
+    let mut files = Vec::new();
+    let mut roots = Vec::new();
+    for dir in dirs {
+        let mut complete = true;
+        if !dir.is_dir() {
+            complete = false;
+        }
+        for entry in WalkDir::new(dir).follow_links(true).into_iter() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    log::warn!("Directory walk error: {}", err);
+                    complete = false;
+                    continue;
+                }
+            };
+            if entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| AUDIO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+                    .unwrap_or(false)
+            {
+                files.push(entry.path().to_path_buf());
+            }
+        }
+        roots.push(ScanRootStatus {
+            path: dir.to_string_lossy().into_owned(),
+            complete,
+        });
+    }
+    (files, roots)
+}
+
+fn path_is_under(path: &str, root: &Path) -> bool {
+    Path::new(path).starts_with(root)
+}
+
+fn is_covered_by_complete_root(path: &str, roots: &[ScanRootStatus]) -> bool {
+    roots
+        .iter()
+        .any(|root| root.complete && path_is_under(path, Path::new(&root.path)))
+}
+
+fn paths_to_prune(
+    cached: impl Iterator<Item = String>,
+    seen: &std::collections::HashSet<String>,
+    roots: &[ScanRootStatus],
+) -> Vec<String> {
+    cached
+        .filter(|path| !seen.contains(path) && is_covered_by_complete_root(path, roots))
         .collect()
 }
 
@@ -83,7 +126,7 @@ pub async fn scan_music_library(
     app: AppHandle,
     paths: Vec<String>,
     library: State<'_, Arc<Mutex<LibraryState>>>,
-) -> Result<Vec<AudioMetadata>, String> {
+) -> Result<ScanResult, String> {
     let dirs = build_scan_dirs(paths, default_music_dir());
 
     log::info!(
@@ -106,83 +149,98 @@ pub async fn scan_music_library(
         (mtimes, by_path)
     };
 
-    let songs =
-        tauri::async_runtime::spawn_blocking(move || -> Result<Vec<AudioMetadata>, String> {
-            let files = collect_audio_files(&dirs);
-            let total = files.len();
-            let _ = app.emit(SCAN_PROGRESS_EVENT, ScanProgress { current: 0, total });
+    let songs = tauri::async_runtime::spawn_blocking(move || -> Result<ScanResult, String> {
+        let (files, mut roots) = collect_audio_files(&dirs);
+        let total = files.len();
+        let _ = app.emit(SCAN_PROGRESS_EVENT, ScanProgress { current: 0, total });
 
-            let emit_every = (total / 100).max(1);
-            let mut seen_paths: std::collections::HashSet<String> =
-                std::collections::HashSet::with_capacity(total);
-            let mut songs: Vec<AudioMetadata> = Vec::with_capacity(total);
+        let emit_every = (total / 100).max(1);
+        let mut seen_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(total);
+        let mut songs: Vec<AudioMetadata> = Vec::with_capacity(total);
 
-            for (idx, path) in files.iter().enumerate() {
-                let path_str = match path.to_str() {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                seen_paths.insert(path_str.clone());
+        for (idx, path) in files.iter().enumerate() {
+            let path_str = match path.to_str() {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            seen_paths.insert(path_str.clone());
+            let cached_meta = cached_by_path.remove(&path_str);
 
-                let mtime = file_mtime(path).unwrap_or(0);
-                let cached_mtime = cached_mtimes.get(&path_str).copied();
+            let mtime = file_mtime(path).unwrap_or(0);
+            let cached_mtime = cached_mtimes.get(&path_str).copied();
 
-                // Unchanged file → reuse the cached metadata (no parse, no DB write).
-                if cached_mtime == Some(mtime) {
-                    if let Some(meta) = cached_by_path.remove(&path_str) {
+            // Unchanged file → reuse the cached metadata (no parse, no DB write).
+            if cached_mtime == Some(mtime) {
+                if let Some(meta) = cached_meta {
+                    songs.push(meta);
+                }
+            } else {
+                // New or modified → parse and upsert.
+                match get_metadata(&path_str) {
+                    Ok(meta) => {
+                        let conn = conn_arc.lock().map_err(|e| e.to_string())?;
+                        if let Err(e) = upsert_track(&conn, &meta, mtime) {
+                            log::warn!("Failed to cache '{}': {}", path_str, e);
+                        }
+                        drop(conn);
                         songs.push(meta);
                     }
-                } else {
-                    // New or modified → parse and upsert.
-                    match get_metadata(&path_str) {
-                        Ok(meta) => {
-                            let conn = conn_arc.lock().map_err(|e| e.to_string())?;
-                            if let Err(e) = upsert_track(&conn, &meta, mtime) {
-                                log::warn!("Failed to cache '{}': {}", path_str, e);
-                            }
-                            drop(conn);
+                    Err(err) => {
+                        log::warn!("Failed to read metadata for '{}': {}", path_str, err);
+                        if let Some(meta) = cached_meta {
                             songs.push(meta);
                         }
-                        Err(err) => {
-                            log::warn!("Failed to read metadata for '{}': {}", path_str, err)
+                        if let Some(root) = roots
+                            .iter_mut()
+                            .find(|root| path_is_under(&path_str, Path::new(&root.path)))
+                        {
+                            root.complete = false;
                         }
                     }
                 }
-
-                let current = idx + 1;
-                if current == total || current % emit_every == 0 {
-                    let _ = app.emit(SCAN_PROGRESS_EVENT, ScanProgress { current, total });
-                }
             }
 
-            // Files that exist in the cache but not on disk → drop from DB.
-            let to_delete: Vec<String> = cached_mtimes
-                .keys()
-                .filter(|p| !seen_paths.contains(*p))
-                .cloned()
-                .collect();
-            if !to_delete.is_empty() {
-                let conn = conn_arc.lock().map_err(|e| e.to_string())?;
-                if let Err(e) = delete_tracks(&conn, &to_delete) {
-                    log::warn!("Failed to prune {} stale tracks: {}", to_delete.len(), e);
-                }
+            let current = idx + 1;
+            if current == total || current % emit_every == 0 {
+                let _ = app.emit(SCAN_PROGRESS_EVENT, ScanProgress { current, total });
             }
+        }
 
-            Ok(songs)
-        })
-        .await
-        .map_err(|e| {
-            log::error!("Scan task failed: {}", e);
-            e.to_string()
-        })??;
+        // Files that exist in the cache but not on disk → drop from DB.
+        let retained_cached: Vec<AudioMetadata> = cached_by_path
+            .values()
+            .filter(|meta| {
+                meta.path
+                    .as_deref()
+                    .is_some_and(|p| !is_covered_by_complete_root(p, &roots))
+            })
+            .cloned()
+            .collect();
+        let to_delete = paths_to_prune(cached_mtimes.keys().cloned(), &seen_paths, &roots);
+        if !to_delete.is_empty() {
+            let conn = conn_arc.lock().map_err(|e| e.to_string())?;
+            if let Err(e) = delete_tracks(&conn, &to_delete) {
+                log::warn!("Failed to prune {} stale tracks: {}", to_delete.len(), e);
+            }
+        }
 
-    log::info!("Scan complete: {} tracks found", songs.len());
+        songs.extend(retained_cached);
+        Ok(ScanResult { songs, roots })
+    })
+    .await
+    .map_err(|e| {
+        log::error!("Scan task failed: {}", e);
+        e.to_string()
+    })??;
+
+    log::info!("Scan complete: {} tracks found", songs.songs.len());
 
     let mut locked = library.lock().map_err(|e| {
         log::error!("Failed to acquire library lock: {}", e);
         e.to_string()
     })?;
-    locked.songs = songs.clone();
+    locked.songs = songs.songs.clone();
 
     Ok(songs)
 }
@@ -276,6 +334,57 @@ mod tests {
     fn no_default_available_still_returns_custom_paths() {
         let dirs = build_scan_dirs(vec!["/custom/a".to_string(), "/custom/b".to_string()], None);
         assert_eq!(dirs.len(), 2);
+    }
+
+    #[test]
+    fn unavailable_and_incomplete_roots_are_not_pruned() {
+        let roots = vec![
+            ScanRootStatus {
+                path: "/offline".into(),
+                complete: false,
+            },
+            ScanRootStatus {
+                path: "/music/partial".into(),
+                complete: false,
+            },
+            ScanRootStatus {
+                path: "/music/ok".into(),
+                complete: true,
+            },
+        ];
+        let cached = [
+            "/offline/album/song.mp3".to_string(),
+            "/music/partial/album/song.mp3".to_string(),
+            "/music/ok/deleted.mp3".to_string(),
+        ];
+        let pruned = paths_to_prune(cached.into_iter(), &Default::default(), &roots);
+        assert_eq!(pruned, vec!["/music/ok/deleted.mp3"]);
+    }
+
+    #[test]
+    fn cached_file_seen_in_successful_coverage_is_not_pruned() {
+        let roots = vec![ScanRootStatus {
+            path: "/music".into(),
+            complete: true,
+        }];
+        let seen = ["/music/present.mp3".to_string()].into_iter().collect();
+        let cached = [
+            "/music/present.mp3".to_string(),
+            "/music/deleted.mp3".to_string(),
+        ];
+        assert_eq!(
+            paths_to_prune(cached.into_iter(), &seen, &roots),
+            vec!["/music/deleted.mp3"]
+        );
+    }
+
+    #[test]
+    fn missing_root_is_reported_incomplete() {
+        let (files, roots) =
+            collect_audio_files(&[PathBuf::from("/definitely/not/a/songbridge/root")]);
+        assert!(files.is_empty());
+        assert_eq!(roots.len(), 1);
+        assert!(!roots[0].complete);
     }
 
     #[test]

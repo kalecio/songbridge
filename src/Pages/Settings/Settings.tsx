@@ -37,6 +37,7 @@ const Settings = () => {
     setLibraryPaths,
     scanLibrary,
     isScanning,
+    scanRoots = [],
     currentTheme,
     setCurrentTheme,
     shortcuts,
@@ -157,7 +158,14 @@ const Settings = () => {
             Rescan library
           </RescanButton>
           {isScanning && <ScanningBadge>Scanning…</ScanningBadge>}
-          {!isScanning && scanSuccess && <SuccessBadge>Library scan complete!</SuccessBadge>}
+          {!isScanning && scanRoots.some((root) => !root.complete) && (
+            <ScanningBadge title={scanRoots.filter((root) => !root.complete).map((root) => root.path).join('\n')}>
+              Some folders unavailable; cached tracks retained
+            </ScanningBadge>
+          )}
+          {!isScanning && scanSuccess && !scanRoots.some((root) => !root.complete) && (
+            <SuccessBadge>Library scan complete!</SuccessBadge>
+          )}
         </ButtonRow>
       </Section>
     </SettingsContainer>
